@@ -22,11 +22,22 @@ REQUIRED_COLUMNS = [
     "effort",
 ]
 DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+DEFAULT_MODEL = "openai/gpt-oss-120b"
+RETIRED_MODEL_REPLACEMENTS = {
+    "llama-3.3-70b-versatile": DEFAULT_MODEL,
+    "llama-3.1-8b-instant": "openai/gpt-oss-20b",
+}
 
 
 st.set_page_config(page_title="TrainTrack | Workout Progress", page_icon="📈", layout="wide")
 load_dotenv(ROOT / ".env")
-MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+CONFIGURED_MODEL = os.getenv("GROQ_MODEL", DEFAULT_MODEL).strip()
+MODEL = RETIRED_MODEL_REPLACEMENTS.get(CONFIGURED_MODEL, CONFIGURED_MODEL)
+if MODEL != CONFIGURED_MODEL:
+    st.warning(
+        f"The configured Groq model '{CONFIGURED_MODEL}' has been retired. "
+        f"Using '{MODEL}' instead; update GROQ_MODEL in your .env or Streamlit secrets."
+    )
 
 
 def get_api_key():
@@ -234,22 +245,105 @@ def load_prompt(prompt_name):
     return (ROOT / "prompts" / prompt_name).read_text(encoding="utf-8")
 
 
-def ask_groq(client, prompt_name, payload, max_tokens):
+def add_groq_debug_entry(entry):
+    entries = st.session_state.setdefault("groq_debug_log", [])
+    entries.append(entry)
+    st.session_state["groq_debug_log"] = entries[-10:]
+
+
+def record_groq_response(prompt_name, response):
+    choices = []
+    for choice in getattr(response, "choices", []) or []:
+        message = getattr(choice, "message", None)
+        choices.append(
+            {
+                "index": getattr(choice, "index", None),
+                "finish_reason": getattr(choice, "finish_reason", None),
+                "message": {
+                    "role": getattr(message, "role", None),
+                    "content": getattr(message, "content", None),
+                    "refusal": getattr(message, "refusal", None),
+                },
+            }
+        )
+
+    usage = getattr(response, "usage", None)
+    add_groq_debug_entry(
+        {
+            "call": prompt_name,
+            "response": {
+                "id": getattr(response, "id", None),
+                "model": getattr(response, "model", None),
+                "created": getattr(response, "created", None),
+                "system_fingerprint": getattr(response, "system_fingerprint", None),
+                "service_tier": getattr(response, "service_tier", None),
+                "choices": choices,
+                "usage": {
+                    "prompt_tokens": getattr(usage, "prompt_tokens", None),
+                    "completion_tokens": getattr(usage, "completion_tokens", None),
+                    "total_tokens": getattr(usage, "total_tokens", None),
+                },
+            },
+        }
+    )
+
+
+def record_groq_error(prompt_name, error):
+    body = getattr(error, "body", None)
+    if isinstance(body, dict):
+        body = body.get("error", body)
+        if isinstance(body, dict):
+            body = {
+                key: body[key]
+                for key in ("message", "type", "code", "param")
+                if key in body
+            }
+    else:
+        body = None
+
+    add_groq_debug_entry(
+        {
+            "call": prompt_name,
+            "error": {
+                "type": type(error).__name__,
+                "message": str(error),
+                "status_code": getattr(error, "status_code", None),
+                "request_id": getattr(error, "request_id", None),
+                "body": body,
+            },
+        }
+    )
+
+
+def ask_groq(client, prompt_name, payload, max_completion_tokens):
     prompt = load_prompt(prompt_name).replace("{{DATA}}", payload)
     response = client.chat.completions.create(
         model=MODEL,
         messages=[{"role": "user", "content": prompt}],
         temperature=0.3,
-        max_tokens=max_tokens,
+        max_completion_tokens=max_completion_tokens,
+        reasoning_effort="low",
     )
+    record_groq_response(prompt_name, response)
     if not response.choices:
         raise ValueError("Groq returned no response choices.")
     try:
-        content = response.choices[0].message.content
+        choice = response.choices[0]
+        content = choice.message.content
     except (AttributeError, IndexError, TypeError):
         raise ValueError("Groq returned an invalid response structure.")
     if not isinstance(content, str) or not content.strip():
-        raise ValueError("Groq returned an empty response.")
+        finish_reason = getattr(choice, "finish_reason", None) or "not provided"
+        completion_tokens = getattr(getattr(response, "usage", None), "completion_tokens", None)
+        token_detail = (
+            f"; completion tokens: {completion_tokens}"
+            if completion_tokens is not None
+            else ""
+        )
+        raise ValueError(
+            f"Groq model '{MODEL}' returned no text "
+            f"(finish reason: {finish_reason}{token_detail})."
+        )
     return content.strip()
 
 
@@ -347,6 +441,9 @@ if current_metrics is None:
         {"rep_volume": 0, "duration_minutes": 0.0, "logged_entries": 0, "training_days": 0}
     )
 
+data_fingerprint = hashlib.sha256(workouts[REQUIRED_COLUMNS].to_csv(index=False).encode("utf-8")).hexdigest()
+analysis_key = f"v2:{MODEL}:{data_fingerprint}:{selected_week.date()}"
+
 st.subheader(f"Week of {selected_week:%B %d, %Y}")
 metric_columns = st.columns(4)
 metric_columns[0].metric("Rep volume", f"{int(current_metrics['rep_volume']):,}", help="Sum of sets × reps; weight is tracked separately.")
@@ -366,7 +463,11 @@ else:
 
 summary_text = default_summary(current_metrics, previous_metrics)
 st.subheader("Weekly progress summary")
-st.write(summary_text)
+saved_analysis = st.session_state.get("generated_analysis", {})
+if saved_analysis.get("key") == analysis_key and saved_analysis.get("summary_is_ai"):
+    st.write(saved_analysis["summary"])
+else:
+    st.write(summary_text)
 
 st.subheader("Progress by exercise")
 exercise_names = sorted(workouts["exercise"].unique())
@@ -412,10 +513,10 @@ notes = st.text_area("Optional check-in (do not include personal or confidential
 if re.search(r"\b(pain|injur\w*|hurt|sore|ache)\b", notes, flags=re.IGNORECASE):
     st.info("Pain-related concerns are outside this app's scope. Please consult a qualified professional.")
 
-data_fingerprint = hashlib.sha256(workouts[REQUIRED_COLUMNS].to_csv(index=False).encode("utf-8")).hexdigest()
-analysis_key = f"{data_fingerprint}:{selected_week.date()}"
 if st.button("Generate AI summary and next-week plan", type="primary"):
+    st.session_state["groq_debug_log"] = []
     ai_summary = summary_text
+    summary_is_ai = False
     ai_plan = fallback_plan(plan_baseline)
     summary_issue = None
     plan_issue = None
@@ -431,7 +532,7 @@ if st.button("Generate AI summary and next-week plan", type="primary"):
                 client,
                 "weekly_summary.txt",
                 summary_payload(current_metrics, previous_for_prompt, selected_week),
-                max_tokens=180,
+                max_completion_tokens=500,
             )
             if re.search(
                 r"\b(medical|diagnos\w*|treat\w*|injur\w*|supplement\w*|medication\w*|pain|therapy)\b",
@@ -440,7 +541,11 @@ if st.button("Generate AI summary and next-week plan", type="primary"):
             ):
                 ai_summary = summary_text
                 summary_issue = "The AI summary did not pass the responsible-language check; showing the local summary instead."
+            else:
+                summary_is_ai = True
         except (APIError, ValueError, OSError) as error:
+            if isinstance(error, APIError):
+                record_groq_error("weekly_summary.txt", error)
             summary_issue = f"Groq could not create the summary ({error}); showing the local summary instead."
 
         if plan_baseline:
@@ -461,28 +566,34 @@ if st.button("Generate AI summary and next-week plan", type="primary"):
                 ensure_ascii=True,
             )
             try:
-                raw_plan = ask_groq(client, "next_week_plan.txt", plan_payload, max_tokens=500)
+                raw_plan = ask_groq(
+                    client,
+                    "next_week_plan.txt",
+                    plan_payload,
+                    max_completion_tokens=1200,
+                )
                 ai_plan, plan_adjusted = validate_and_cap_plan(raw_plan, plan_baseline)
             except (APIError, ValueError, json.JSONDecodeError, OSError) as error:
+                if isinstance(error, APIError):
+                    record_groq_error("next_week_plan.txt", error)
                 plan_issue = f"Groq plan was unavailable or invalid ({error}); showing a local rule-capped plan instead."
                 ai_plan = fallback_plan(plan_baseline)
     st.session_state["generated_analysis"] = {
         "key": analysis_key,
         "summary": ai_summary,
+        "summary_is_ai": summary_is_ai,
         "plan": ai_plan,
         "summary_issue": summary_issue,
         "plan_issue": plan_issue,
         "plan_adjusted": plan_adjusted,
         "no_key": not bool(api_key),
     }
+    st.rerun()
 
 generated = st.session_state.get("generated_analysis", {})
 if generated.get("key") == analysis_key:
     if generated["summary_issue"]:
         st.warning(generated["summary_issue"])
-    if not generated["no_key"]:
-        st.markdown("**Groq-generated weekly summary**")
-        st.write(generated["summary"])
     if generated["plan_issue"]:
         st.warning(generated["plan_issue"])
     if generated["plan_adjusted"]:
@@ -507,3 +618,13 @@ st.dataframe(week_table.tail(12).reset_index(), use_container_width=True, hide_i
 
 st.divider()
 st.caption(f"Groq model: {MODEL}. Counts and progress metrics are computed locally with pandas.")
+with st.expander("Groq response debug", expanded=False):
+    st.caption(
+        "Shows provider response metadata and returned text, not your API key or prompt. "
+        "Review it before sharing a screenshot."
+    )
+    debug_entries = st.session_state.get("groq_debug_log", [])
+    if debug_entries:
+        st.json(debug_entries)
+    else:
+        st.info("Click 'Generate AI summary and next-week plan' to capture a Groq response.")
