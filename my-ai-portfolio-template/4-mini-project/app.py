@@ -26,7 +26,7 @@ DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sun
 
 st.set_page_config(page_title="TrainTrack | Workout Progress", page_icon="📈", layout="wide")
 load_dotenv(ROOT / ".env")
-MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 
 
 def get_api_key():
