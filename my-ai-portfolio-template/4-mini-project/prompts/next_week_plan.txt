@@ -1,0 +1,4 @@
+Create a modest next-week workout plan using only the exercise names and limits in the JSON below. Return ONLY a valid JSON array, with each item having exactly these keys and types: {"day":"Monday","exercise":"exact exercise name","sets":2,"reps":8}. Use day names Monday through Sunday, positive integer sets and reps, and no new exercises. Plan volume is the sum of sets × reps for each exercise across the entire week; never exceed that exercise's maximum_next_week_rep_volume. Keep entries simple and supportive. Do not provide medical, pain, injury, supplement, or treatment advice. If no exercise baselines are supplied, return [].
+
+Planning data:
+{{DATA}}
